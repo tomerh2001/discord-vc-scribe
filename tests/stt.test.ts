@@ -100,3 +100,36 @@ test('a failed translation reports the error without falling back to untranslate
 	await assert.rejects(transcribe(Buffer.alloc(4)), /STT server returned 503: Translation unavailable/);
 	assert.equal(request.mock.callCount(), 1);
 });
+
+test('translation sends language hints without a speaker ID and reads both texts', async t => {
+	configure(t, {sttTask: 'translate', sttLanguages: ['en', 'he'], sttVad: true});
+	for (const hint of ['he', 'ru', undefined]) {
+		t.mock.method(globalThis, 'fetch', async (_input: URL, init: RequestInit) => {
+			const form = init.body as FormData;
+			assert.equal(form.get('preferred_languages'), 'en,he');
+			assert.equal(form.get('recent_language'), hint === 'he' ? 'he' : null);
+			assert.equal(form.has('language'), false);
+			return Response.json({text: ' Hello. ', original_text: ' שלום. ', language: 'he', language_probability: 0.71,
+				segments: [{avg_logprob: -0.3, no_speech_prob: 0.05}]});
+		});
+		assert.deepEqual(await transcribe(Buffer.alloc(4), hint), {
+			text: 'Hello.', originalText: 'שלום.', language: 'he', languageProbability: 0.71,
+			avgLogprob: -0.3, noSpeechProb: 0.05,
+		});
+		t.mock.restoreAll();
+	}
+});
+
+test('short Hebrew clips need VAD and an explicit minimum always wins', () => {
+	for (const [vad, min, expected] of [['true', '', '350'], ['false', '', '600'], ['true', '800', '800']]) {
+		const env = {...process.env, DISCORD_TOKEN: 'test-token', STT_LANGUAGES: 'en,he', STT_VAD: vad, STT_TASK: 'translate'};
+		if (min) env.MIN_SPEECH_MS = min;
+		else delete env.MIN_SPEECH_MS;
+		const result = spawnSync(process.execPath, ['--import', 'tsx', '--input-type=module', '-e',
+			"const {config} = await import('./src/config.ts'); console.log(config.minSpeechMs);"], {
+			cwd: fileURLToPath(new URL('..', import.meta.url)), env, encoding: 'utf8',
+		});
+		assert.equal(result.status, 0, result.stderr);
+		assert.equal(result.stdout.trim(), expected);
+	}
+});

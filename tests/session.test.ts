@@ -11,6 +11,10 @@ import {config} from '../src/config.js';
 
 const route = {guildId: 'guild', voiceChannelId: 'voice-a', logChannelId: 'text-a'};
 const spoken: Transcription = {text: 'A useful sentence with enough words.', language: 'en', noSpeechProb: 0, avgLogprob: 0};
+const hebrew: Transcription = {
+	language: 'he', originalText: 'מה השעה?', text: 'What time is it?',
+	languageProbability: 0.95, noSpeechProb: 0.03, avgLogprob: -0.3,
+};
 const pcm = Buffer.alloc(48_000 * 4 * 2);
 const deferred = <T>() => {
 	let resolve!: (value: T) => void;
@@ -18,7 +22,7 @@ const deferred = <T>() => {
 	return {promise, resolve};
 };
 
-function fixture(dependencies: ConstructorParameters<typeof TranscriberSession>[2] = {}) {
+function fixture(dependencies: ConstructorParameters<typeof TranscriberSession>[2] = {}, input: 'pcm' | 'opus' = 'pcm') {
 	const sent: Array<{channelId: string; content: string}> = [];
 	const destinations = new Map(['text-a', 'text-b'].map(id => [id, {
 		id, isTextBased: () => true,
@@ -35,7 +39,7 @@ function fixture(dependencies: ConstructorParameters<typeof TranscriberSession>[
 	const client = {
 		user: {id: 'bot'}, guilds: {fetch: async () => guild},
 		channels: {fetch: async (id: string) => destinations.get(id)},
-		users: {fetch: async (id: string) => ({id, bot: false})},
+		users: {cache: new Map(), fetch: async (id: string) => ({id, bot: false})},
 	} as unknown as Client;
 	const speaking = Object.assign(new EventEmitter(), {users: new Map<string, number>()});
 	const streams: PassThrough[] = [];
@@ -49,7 +53,7 @@ function fixture(dependencies: ConstructorParameters<typeof TranscriberSession>[
 	const session = new TranscriberSession(client, route, {
 		join: () => { joins++; return connection; },
 		waitForReady: async () => { connection.state = {status: VoiceConnectionStatus.Ready} as any; },
-		createDecoder: () => new PassThrough(),
+		...(input === 'pcm' && {createDecoder: () => new PassThrough()}),
 		transcribe: async () => spoken,
 		...dependencies,
 	});
@@ -159,12 +163,73 @@ test('selection changes during Ready suppress capture and leave handoff control 
 	assert.deepEqual(f.disconnects, [false]);
 });
 
+test('cached humans subscribe in time for the first packet and cached bots stay excluded', async t => {
+	const f = fixture();
+	t.after(() => f.session.stop(false));
+	const lookup = t.mock.method(f.client.users, 'fetch');
+	await f.session.start(false);
+	for (const id of ['bot', 'human']) {
+		f.client.users.cache.set(id, {id, bot: id === 'bot', partial: false} as any);
+		f.speaking.users.set(id, Date.now());
+		f.speaking.emit('start', id);
+		assert.equal(f.streams.length, id === 'bot' ? 0 : 1);
+	}
+	assert.equal(lookup.mock.callCount(), 0);
+});
+
+test('partial and uncached users require a successful human lookup before capture', async t => {
+	const f = fixture();
+	t.after(() => f.session.stop(false));
+	f.client.users.cache.set('partial', {partial: true} as any);
+	f.client.users.fetch = (async (id: string) => {
+		if (id === 'missing') throw new Error('Unknown user');
+		return {id, bot: true};
+	}) as any;
+	await f.session.start(false);
+	for (const id of ['partial', 'unknown-bot', 'missing']) {
+		f.speaking.users.set(id, Date.now());
+		f.speaking.emit('start', id);
+	}
+	await setImmediate();
+	assert.equal(f.streams.length, 0);
+});
+
+test('a lookup that outlasts the utterance leaves no idle subscription', async t => {
+	const f = fixture();
+	t.after(() => f.session.stop(false));
+	await f.session.start(false);
+	f.speaking.users.set('human', Date.now());
+	f.speaking.emit('start', 'human');
+	f.speaking.users.delete('human');
+	await setImmediate();
+	assert.equal(f.streams.length, 0);
+});
+
+test('a corrupt Opus packet leaves the audio on both sides in one segment', async t => {
+	const lengths: number[] = [];
+	const f = fixture({transcribe: async wav => { lengths.push(wav.length); return spoken; }}, 'opus');
+	t.after(() => f.session.stop(false));
+	await f.session.start(false);
+	f.speaking.users.set('human', Date.now());
+	f.speaking.emit('start', 'human');
+	await setImmediate();
+	const packet = Buffer.from([0xf8, 0xff, 0xfe]); // 20 ms of Opus silence
+	for (let i = 0; i < 16; i++) f.streams[0].write(packet);
+	f.streams[0].write(Buffer.from([0xff])); // truncated frame count
+	for (let i = 0; i < 16; i++) f.streams[0].write(packet);
+	f.speaking.users.delete('human');
+	f.streams[0].end();
+	await setImmediate();
+	assert.deepEqual(lengths, [44 + 32 * 960 * 2]); // WAV header + mono PCM
+});
+
 test('duplicate speaking events share one user lookup and stop prevents a late subscription', async () => {
 	const f = fixture();
 	const lookup = deferred<any>();
 	let lookups = 0;
 	f.client.users.fetch = (() => { lookups++; return lookup.promise; }) as any;
 	await f.session.start(false);
+	f.speaking.users.set('human', Date.now());
 	const first = internals(f.session).captureUser('human', f.connection);
 	const second = internals(f.session).captureUser('human', f.connection);
 	assert.equal(lookups, 1);
@@ -422,6 +487,84 @@ test('final speech finishes before the channel stop notice', async () => {
 	]);
 });
 
+async function transcriptContent(result: Transcription, shared = false) {
+	const f = fixture({transcribe: async () => result, labelSource: () => shared});
+	await internals(f.session).finishSegment('human', pcm, 0);
+	await internals(f.session).sendQueue;
+	await f.session.stop(false);
+	return f.sent.map(message => message.content);
+}
+
+test('Hebrew and English share a single attributed message without pinging anyone', async t => {
+	const f = fixture({labelSource: () => true, transcribe: async () => ({...hebrew, text: 'Hello @everyone'})});
+	t.after(() => f.session.stop(false));
+	const send = t.mock.method(f.destinations.get('text-a')!, 'send');
+	await internals(f.session).finishSegment('human', pcm, 0);
+	await internals(f.session).sendQueue;
+	assert.deepEqual(f.sent, [{channelId: 'text-a', content: '`HEB → ENG` <#voice-a> <@human>\nמה השעה?\nHello @everyone'}]);
+	assert.deepEqual(send.mock.calls[0].arguments[0], {content: f.sent[0].content, allowedMentions: {parse: []}});
+	assert.deepEqual(await transcriptContent(hebrew), ['`HEB → ENG` <@human>\nמה השעה?\nWhat time is it?']);
+});
+
+test('missing or repeated translations show just the Hebrew source', async () => {
+	for (const text of ['', '...', 'מה השעה?', 'מה השעה']) {
+		assert.deepEqual(await transcriptContent({...hebrew, text}), ['`HEB` <@human>\nמה השעה?']);
+	}
+	assert.deepEqual(await transcriptContent({...hebrew, originalText: 'שלום Dan', text: 'שלום Dan!'}), ['`HEB` <@human>\nשלום Dan']);
+	assert.deepEqual(await transcriptContent({...hebrew, originalText: undefined, text: ''}), []);
+});
+
+test('only translated Hebrew with a Hebrew source uses two lines', async t => {
+	assert.deepEqual(await transcriptContent({...spoken, originalText: hebrew.originalText}), [`<@human> ${spoken.text}`]);
+	assert.deepEqual(await transcriptContent({...hebrew, originalText: 'English'}), ['`HEB → ENG` <@human> What time is it?']);
+	assert.deepEqual(await transcriptContent({...hebrew, language: 'ru'}), ['`RUS → ENG` <@human> What time is it?']);
+	const task = config.sttTask;
+	t.after(() => { config.sttTask = task; });
+	config.sttTask = 'transcribe';
+	assert.deepEqual(await transcriptContent({...hebrew, text: 'מה השעה?'}), ['<@human> מה השעה?']);
+});
+
+test('long bilingual messages keep both languages within the Discord limit', async () => {
+	const longHebrew = 'שלום '.repeat(500);
+	const longEnglish = 'hello '.repeat(500);
+	for (const [originalText, text] of [[longHebrew, longEnglish], ['שלום', longEnglish], [longHebrew, 'hello']]) {
+		const messages = await transcriptContent({...hebrew, originalText, text}, true);
+		assert.equal(messages.length, 1);
+		assert.equal(messages[0].length, 2000);
+		const [header, source, translation] = messages[0].split('\n');
+		assert.equal(header, '`HEB → ENG` <#voice-a> <@human>');
+		assert.ok(source.startsWith('שלום'));
+		assert.ok(translation.startsWith('hello'));
+		assert.ok(source.length >= Math.min(originalText.length, 950));
+		assert.ok(translation.length >= Math.min(text.length, 950));
+	}
+});
+
+test('short Hebrew thanks require a matching source and strong language or source evidence', async () => {
+	const thanks = {...hebrew, originalText: 'תודה.', text: 'Thank you!', languageProbability: 0.064, avgLogprob: -0.41, noSpeechProb: 0.01};
+	assert.deepEqual(await transcriptContent(thanks), ['`HEB → ENG` <@human>\nתודה.\nThank you!']);
+	const longer = {...thanks, originalText: 'תודה רבה!', avgLogprob: -0.6, languageProbability: 0.95, noSpeechProb: 0.15};
+	assert.deepEqual(await transcriptContent(longer), ['`HEB → ENG` <@human>\nתודה רבה!\nThank you!']);
+	assert.deepEqual(await transcriptContent({...longer, text: 'תודה רבה'}), ['`HEB` <@human>\nתודה רבה!']);
+	for (const overrides of [
+		{originalText: undefined}, {originalText: 'אחר'}, {originalText: 'תודה שצפיתם'},
+		{avgLogprob: -0.6}, {avgLogprob: 0, languageProbability: undefined}, {noSpeechProb: 0.3},
+		{text: 'Thanks for watching!'}, {text: '', avgLogprob: -0.9},
+	]) assert.deepEqual(await transcriptContent({...thanks, ...overrides}), []);
+});
+
+test('a late Hebrew result cannot send either line after deafening', async t => {
+	const result = deferred<Transcription>();
+	const f = fixture({transcribe: () => result.promise});
+	t.after(() => f.session.stop(false));
+	const pending = internals(f.session).finishSegment('human', pcm, 0);
+	f.session.onVoiceStateUpdate(voiceState('voice-a'), voiceState('voice-a', true));
+	result.resolve(hebrew);
+	await pending;
+	await internals(f.session).sendQueue;
+	assert.equal(f.sent.some(({content}) => content.includes(hebrew.text) || content.includes(hebrew.originalText!)), false);
+});
+
 test('English translations survive source-language filters while transcription still respects them', async t => {
 	const previous = {sttTask: config.sttTask, sttLanguages: config.sttLanguages};
 	t.after(() => Object.assign(config, previous));
@@ -435,4 +578,34 @@ test('English translations survive source-language filters while transcription s
 		assert.equal(f.sent.length, task === 'translate' ? 1 : 0);
 		await f.session.stop(false);
 	}
+});
+
+test('language hints are per speaker, expire, and clear on destination changes', async t => {
+	const hints: Array<string | undefined> = [];
+	const f = fixture({transcribe: async (_wav, hint) => {
+		hints.push(hint);
+		return {...hebrew, languageProbability: hints.length === 3 ? 0.1 : 0.95};
+	}});
+	t.after(() => f.session.stop(false));
+	let now = 10_000;
+	t.mock.method(Date, 'now', () => now);
+	const segment = (user: string, epoch = 0) => internals(f.session).finishSegment(user, pcm, epoch);
+	await segment('A');
+	await segment('B');
+	now += 30_000;
+	await segment('A');
+	now += 20_000; // The weak third detection must not refresh A's hint.
+	await segment('A');
+	f.session.updateDestination('text-b');
+	await segment('A', 1);
+	assert.deepEqual(hints, [undefined, undefined, 'he', undefined, undefined]);
+});
+
+test('clear short replies survive the stock noise filter', async () => {
+	const result = {...hebrew, avgLogprob: -0.34, noSpeechProb: 0.01, languageProbability: 0.99};
+	assert.equal((await transcriptContent({...result, originalText: 'תודה לך', text: 'Thank you!'})).length, 1);
+	assert.equal((await transcriptContent({...result, originalText: 'אתה?', text: 'You?'})).length, 1);
+	const english = {...result, language: 'en', originalText: undefined, text: 'Thank you.'};
+	assert.deepEqual(await transcriptContent(english), ['<@human> Thank you.']);
+	assert.deepEqual(await transcriptContent({...english, languageProbability: 0.1}), []);
 });

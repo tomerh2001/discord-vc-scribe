@@ -2,6 +2,8 @@ import {config} from './config.js';
 
 export type Transcription = {
 	text: string;
+	originalText?: string;
+	languageProbability?: number;
 	/** Source language reported by the model, normalized (e.g. "english" -> "en"), or "unknown". */
 	language: string;
 	/** Lowest per-segment no-speech probability — high values mean the clip is likely noise. */
@@ -11,7 +13,13 @@ export type Transcription = {
 };
 
 type VerboseSegment = {avg_logprob?: number; no_speech_prob?: number};
-type VerboseResponse = {text?: string; language?: string; segments?: VerboseSegment[]};
+type VerboseResponse = {
+	text?: string;
+	language?: string;
+	original_text?: string;
+	language_probability?: number;
+	segments?: VerboseSegment[];
+};
 
 const LANGUAGE_ALIASES: Record<string, string> = {english: 'en', hebrew: 'he', iw: 'he'};
 
@@ -19,13 +27,18 @@ const LANGUAGE_ALIASES: Record<string, string> = {english: 'en', hebrew: 'he', i
  * Send a WAV buffer to an OpenAI-compatible audio endpoint. Translation
  * produces English text while preserving source-language and confidence metadata.
  */
-export async function transcribe(wav: Buffer): Promise<Transcription> {
+export async function transcribe(wav: Buffer, recentLanguage?: string): Promise<Transcription> {
 	const form = new FormData();
 	form.append('file', new Blob([new Uint8Array(wav)], {type: 'audio/wav'}), 'audio.wav');
 	form.append('model', config.sttModel);
 	form.append('response_format', 'verbose_json');
 	if (config.sttTask === 'transcribe' && config.sttLanguage) {
 		form.append('language', config.sttLanguage);
+	} else if (config.sttTask === 'translate' && config.sttLanguages.length) {
+		form.append('preferred_languages', config.sttLanguages.join(','));
+		if (recentLanguage && config.sttLanguages.includes(recentLanguage)) {
+			form.append('recent_language', recentLanguage);
+		}
 	}
 
 	if (config.sttVad) {
@@ -51,9 +64,11 @@ export async function transcribe(wav: Buffer): Promise<Transcription> {
 
 	return {
 		text: (result.text ?? '').trim(),
+		...(result.original_text && {originalText: result.original_text.trim()}),
+		...(typeof result.language_probability === 'number' && {languageProbability: result.language_probability}),
 		language: LANGUAGE_ALIASES[rawLanguage] ?? rawLanguage,
-		noSpeechProb: segments.length > 0 ? Math.min(...segments.map(s => s.no_speech_prob ?? 0)) : 0,
-		avgLogprob: segments.length > 0
+		noSpeechProb: segments.length > 0 ? Math.min(...segments.map(s => s.no_speech_prob ?? 1)) : 0,
+		avgLogprob: segments.length > 0 && segments.every(s => s.avg_logprob !== undefined)
 			? segments.reduce((sum, s) => sum + (s.avg_logprob ?? 0), 0) / segments.length
 			: 0,
 	};
