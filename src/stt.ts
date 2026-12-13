@@ -1,4 +1,4 @@
-import {config} from './config.js';
+import {config, isLanguageAllowed} from './config.js';
 
 export type Transcription = {
 	text: string;
@@ -32,11 +32,12 @@ export async function transcribe(wav: Buffer, recentLanguage?: string): Promise<
 	form.append('file', new Blob([new Uint8Array(wav)], {type: 'audio/wav'}), 'audio.wav');
 	form.append('model', config.sttModel);
 	form.append('response_format', 'verbose_json');
-	if (config.sttTask === 'transcribe' && config.sttLanguage) {
+	if (config.sttTask === 'transcribe' && config.sttLanguage && isLanguageAllowed(config.sttLanguage)) {
 		form.append('language', config.sttLanguage);
-	} else if (config.sttTask === 'translate' && config.sttLanguages.length) {
-		form.append('preferred_languages', config.sttLanguages.join(','));
-		if (recentLanguage && config.sttLanguages.includes(recentLanguage)) {
+	}
+	if (config.sttLanguages.length) {
+		form.append('allowed_languages', config.sttLanguages.join(','));
+		if (config.sttTask === 'translate' && recentLanguage && isLanguageAllowed(recentLanguage)) {
 			form.append('recent_language', recentLanguage);
 		}
 	}

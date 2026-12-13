@@ -9,7 +9,7 @@ import type {Client, VoiceBasedChannel, VoiceState} from 'discord.js';
 import type {Transform, TransformCallback} from 'node:stream';
 import prism from 'prism-media';
 import {pcmDurationMs, pcmToWavMono} from './audio.js';
-import {config} from './config.js';
+import {config, isLanguageAllowed} from './config.js';
 import type {Assignment} from './state.js';
 import {transcribe, type Transcription} from './stt.js';
 
@@ -560,14 +560,14 @@ export class TranscriberSession {
 			if (durationMs < config.minSpeechMs) return;
 			const at = Date.now();
 			const previous = this.lastLanguage.get(userId);
-			const hint = previous && at - previous.at < LANGUAGE_HINT_MS ? previous.language : undefined;
+			const hint = previous && at - previous.at < LANGUAGE_HINT_MS && isLanguageAllowed(previous.language)
+				? previous.language : undefined;
 			const result = await this.dependencies.transcribe(pcmToWavMono(pcm), hint);
-			if (!this.audioIsCurrent(epoch)) return;
+			if (!this.audioIsCurrent(epoch) || !isLanguageAllowed(result.language)) return;
 			const {text, language, noSpeechProb, avgLogprob, originalText} = result;
 			const original = config.sttTask === 'translate' && language === 'he' && originalText && /[א-ת]/.test(originalText)
 				? originalText.trim() : '';
 			if (!original && (!text || /^[\s.,!?\-–—'"«»()[\]]*$/.test(text))) return;
-			if (config.sttTask === 'transcribe' && config.sttLanguages.length > 0 && !config.sttLanguages.includes(language)) return;
 			if (noSpeechProb > 0.6 && avgLogprob < -0.7) return;
 			if (isLikelyHallucination(result, original, durationMs)) return;
 			// Only a confident detection can seed a hint. A corrected guess must

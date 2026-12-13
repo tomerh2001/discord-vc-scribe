@@ -10,7 +10,7 @@ A self-hosted Discord transcription bot that watches any number of voice-to-chat
 
 Speech is translated into English by default, with automatic source-language detection. English speech stays in English. Set `STT_TASK=transcribe` to retain the original spoken language instead. Use a multilingual model that supports translation, such as Whisper small, medium, or large-v3.
 
-Translated messages start with a compact code-style language label, such as `HEB → ENG`, before the voice-channel and speaker labels. English speech has no translation label. If the speech server omits the source language, `AUTO → ENG` identifies automatic translation without guessing the language.
+Translated messages start with a compact code-style language label, such as `HEB → ENG`, before the voice-channel and speaker labels. English speech has no translation label. If no language filter is set and the speech server omits the source language, `AUTO → ENG` identifies automatic translation without guessing the language.
 
 The optional [Hebrew and English worker](#hebrew-and-english) posts the Hebrew transcript and its English translation together. English speech still appears once.
 
@@ -105,15 +105,15 @@ Dragging the bot to another room does not create or change a mapping. Use the co
 
 ## Hebrew and English
 
-The CUDA worker recognizes Hebrew with Whisper and translates the resulting text locally with [Helsinki-NLP OPUS-MT](https://huggingface.co/Helsinki-NLP/opus-mt-tc-big-he-en). A Hebrew message contains the speaker, original words and English translation. If translation fails, the bot keeps the Hebrew under a `HEB` label. Other languages still use Whisper translation.
+The CUDA worker recognizes Hebrew with Whisper and translates the resulting text locally with [Helsinki-NLP OPUS-MT](https://huggingface.co/Helsinki-NLP/opus-mt-tc-big-he-en). A Hebrew message contains the speaker, original words and English translation. If translation fails, the bot keeps the Hebrew under a `HEB` label. The bilingual worker only decodes English and Hebrew. English speech stays on one line.
 
 1. On Linux, run `uv run speech/prepare_model.py /path/to/cache/he-en` once. The script checks the downloaded weights and creates a CPU translation model. Give the worker read access to this directory.
 2. Run `ghcr.io/tomerh2001/discord-vc-scribe:stt-cuda` with NVIDIA GPU access and mount the cache at `/cache`. Set `HF_HOME=/cache`. Use a multilingual model such as `Systran/faster-whisper-large-v3`. Keep this worker on the bot's internal network.
 3. Point the bot's `STT_URL` at the worker on port 8000. Set `STT_TASK=translate`, `STT_LANGUAGES=en,he` and `STT_VAD=true`.
 
-The worker checks speech activity before language detection. On ambiguous clips it can compare Hebrew with the leading language. A confident language detection can guide that speaker's short replies for 45 seconds. Only the language code goes to the worker. The bot clears hints when audio is invalidated, including on deafening or a destination change.
+The worker checks speech activity before language detection. It discards language scores outside the configured set before selecting a transcript. On ambiguous clips it compares the Hebrew and English transcripts. A confident language detection can guide that speaker's short replies for 45 seconds. Only the language code goes to the worker. The bot clears hints when audio is invalidated, including on deafening or a destination change.
 
-The stock Speaches translations endpoint accepts no source-language override and omits the language probability. The bundled worker handles `/v1/audio/translations` for the bot and returns `original_text` for Hebrew, `language_probability` for the selected language and confidence scores for the source. Other endpoints go to Speaches.
+With an allowlist set, the bot discards responses with missing or unlisted language labels before saving a speaker hint or posting. The stock Speaches translations endpoint accepts no source-language override and omits the language probability. The bundled worker handles `/v1/audio/translations` for the bot and returns `original_text` for Hebrew, `language_probability` for the selected language and confidence scores for the source. Other endpoints go to Speaches.
 
 ## Configuration
 
@@ -126,7 +126,7 @@ Set configuration in `.env`; see [.env.example](.env.example).
 | `STT_MODEL` | `Systran/faster-whisper-small` | Transcription model |
 | `STT_TASK` | `translate` | `translate` produces English; `transcribe` retains the source language |
 | `STT_LANGUAGE` | auto-detect | Optional source-language hint for transcription only |
-| `STT_LANGUAGES` | all | Filter for transcription. The bilingual worker treats these as preferences during translation |
+| `STT_LANGUAGES` | all | Comma-separated list of allowed source languages for both tasks. The bilingual worker supports only `en` and `he` |
 | `STT_VAD` | off | Enable server voice-activity detection with `true`, `yes`, or `1` |
 | `ALLOWED_GUILD_IDS` | allow all | Comma-separated server IDs; the bot leaves other servers |
 | `SILENCE_MS` | `1200` | Pause length that ends a speech segment |
