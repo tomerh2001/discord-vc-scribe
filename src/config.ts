@@ -31,7 +31,7 @@ export const config = {
 	sttTask: task,
 	/** Transcription-only ISO 639-1 language hint (e.g. "en", "he"). Translation always auto-detects. */
 	sttLanguage: process.env.STT_LANGUAGE || undefined,
-	/** Filter transcriptions, or guide ambiguous language detection during translation. */
+	/** Allowed source languages for both tasks. An empty list permits all languages. */
 	sttLanguages: languages,
 	sttVad: vad,
 	/** Comma-separated guild IDs allowed to use the bot; it leaves any other guild. Empty = allow all. */
@@ -47,3 +47,7 @@ export const config = {
 	maxSegmentMs: Number(process.env.MAX_SEGMENT_MS ?? 45_000),
 	dataDir: process.env.DATA_DIR ?? './data',
 };
+
+export function isLanguageAllowed(language: string): boolean {
+	return config.sttLanguages.length === 0 || (language !== 'unknown' && config.sttLanguages.includes(language));
+}

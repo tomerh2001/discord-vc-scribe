@@ -515,13 +515,16 @@ test('missing or repeated translations show just the Hebrew source', async () =>
 });
 
 test('only translated Hebrew with a Hebrew source uses two lines', async t => {
+	const previous = {sttTask: config.sttTask, sttLanguages: config.sttLanguages};
+	t.after(() => Object.assign(config, previous));
+	config.sttLanguages = [];
 	assert.deepEqual(await transcriptContent({...spoken, originalText: hebrew.originalText}), [`<@human> ${spoken.text}`]);
 	assert.deepEqual(await transcriptContent({...hebrew, originalText: 'English'}), ['`HEB → ENG` <@human> What time is it?']);
 	assert.deepEqual(await transcriptContent({...hebrew, language: 'ru'}), ['`RUS → ENG` <@human> What time is it?']);
-	const task = config.sttTask;
-	t.after(() => { config.sttTask = task; });
+	assert.deepEqual(await transcriptContent({...spoken, language: 'unknown'}), [`\`AUTO → ENG\` <@human> ${spoken.text}`]);
 	config.sttTask = 'transcribe';
 	assert.deepEqual(await transcriptContent({...hebrew, text: 'מה השעה?'}), ['<@human> מה השעה?']);
+	assert.deepEqual(await transcriptContent({...spoken, language: 'ru'}), [`<@human> ${spoken.text}`]);
 });
 
 test('long bilingual messages keep both languages within the Discord limit', async () => {
@@ -565,20 +568,31 @@ test('a late Hebrew result cannot send either line after deafening', async t => 
 	assert.equal(f.sent.some(({content}) => content.includes(hebrew.text) || content.includes(hebrew.originalText!)), false);
 });
 
-test('English translations survive source-language filters while transcription still respects them', async t => {
-	const previous = {sttTask: config.sttTask, sttLanguages: config.sttLanguages};
-	t.after(() => Object.assign(config, previous));
-	config.sttLanguages = ['en', 'he'];
-	for (const task of ['translate', 'transcribe'] as const) {
+for (const task of ['translate', 'transcribe'] as const) {
+	test(`${task} rejects unsupported and missing languages before posting or changing speaker history`, async t => {
+		const previous = {sttTask: config.sttTask, sttLanguages: config.sttLanguages};
+		t.after(() => Object.assign(config, previous));
 		config.sttTask = task;
-		const f = fixture({transcribe: async () => ({...spoken, language: 'ru'})});
-		await f.session.start(false);
-		await internals(f.session).finishSegment('human', pcm, 0);
+		config.sttLanguages = ['en', 'he'];
+		const hints: Array<string | undefined> = [];
+		const guesses = ['ru', 'unknown', 'en', 'ar', '', 'he', 'fr', 'en'];
+		const f = fixture({transcribe: async (_wav, hint) => {
+			const language = guesses[hints.length];
+			hints.push(hint);
+			if (language === 'he') return task === 'translate' ? hebrew : {...hebrew, text: 'מה השעה?'};
+			return {...spoken, language, languageProbability: 0.99};
+		}});
+		t.after(() => f.session.stop(false));
+		for (const _ of guesses) await internals(f.session).finishSegment('human', pcm, 0);
 		await internals(f.session).sendQueue;
-		assert.equal(f.sent.length, task === 'translate' ? 1 : 0);
-		await f.session.stop(false);
-	}
-});
+		assert.deepEqual(hints, [undefined, undefined, undefined, 'en', 'en', 'en', 'he', 'he']);
+		const english = `<@human> ${spoken.text}`;
+		const translated = '`HEB → ENG` <@human>\nמה השעה?\nWhat time is it?';
+		assert.deepEqual(f.sent.map(message => message.content), [
+			english, task === 'translate' ? translated : '<@human> מה השעה?', english,
+		]);
+	});
+}
 
 test('language hints are per speaker, expire, and clear on destination changes', async t => {
 	const hints: Array<string | undefined> = [];

@@ -56,17 +56,19 @@ test('translation uploads audio with auto-detection, verbose confidence and VAD'
 	});
 });
 
-test('translation keeps English, other source languages and responses without language metadata', async t => {
-	configure(t, {sttTask: 'translate', sttLanguage: 'en', sttLanguages: ['en', 'he'], sttVad: false});
+test('unrestricted translation keeps any source language and responses without language metadata', async t => {
+	configure(t, {sttTask: 'translate', sttLanguage: 'en', sttLanguages: [], sttVad: false});
 	for (const [language, normalized] of [['English', 'en'], ['ru', 'ru'], [undefined, 'unknown']]) {
 		t.mock.method(globalThis, 'fetch', async (input: URL, init: RequestInit) => {
 			assert.equal(input.pathname, '/v1/audio/translations');
 			const form = init.body as FormData;
 			assert.equal(form.has('language'), false);
+			assert.equal(form.has('allowed_languages'), false);
+			assert.equal(form.has('recent_language'), false);
 			assert.equal(form.has('vad_filter'), false);
 			return Response.json({text: 'The output is English.', language});
 		});
-		assert.deepEqual(await transcribe(Buffer.alloc(4)), {
+		assert.deepEqual(await transcribe(Buffer.alloc(4), 'he'), {
 			text: 'The output is English.', language: normalized, noSpeechProb: 0, avgLogprob: 0,
 		});
 		t.mock.restoreAll();
@@ -74,19 +76,37 @@ test('translation keeps English, other source languages and responses without la
 });
 
 test('source-language transcription uses its own endpoint and optional language hint', async t => {
-	configure(t, {sttTask: 'transcribe', sttVad: false});
+	configure(t, {sttTask: 'transcribe', sttLanguages: [], sttVad: false});
 	for (const language of ['he', undefined]) {
 		config.sttLanguage = language;
 		t.mock.method(globalThis, 'fetch', async (input: URL, init: RequestInit) => {
 			assert.equal(input.pathname, '/v1/audio/transcriptions');
 			const form = init.body as FormData;
 			assert.equal(form.get('language'), language ?? null);
+			assert.equal(form.has('allowed_languages'), false);
 			assert.equal(form.get('response_format'), 'verbose_json');
 			return Response.json({text: 'שלום', language: 'iw'});
 		});
 		const result = await transcribe(Buffer.alloc(4));
 		assert.equal(result.text, 'שלום');
 		assert.equal(result.language, 'he');
+		t.mock.restoreAll();
+	}
+});
+
+test('transcription sends its source allowlist and omits conflicting language hints', async t => {
+	configure(t, {sttTask: 'transcribe', sttLanguages: ['en', 'he']});
+	for (const hint of ['en', 'he', 'ru', undefined]) {
+		config.sttLanguage = hint;
+		t.mock.method(globalThis, 'fetch', async (input: URL, init: RequestInit) => {
+			assert.equal(input.pathname, '/v1/audio/transcriptions');
+			const form = init.body as FormData;
+			assert.equal(form.get('allowed_languages'), 'en,he');
+			assert.equal(form.get('language'), hint === 'he' || hint === 'en' ? hint : null);
+			assert.equal(form.has('recent_language'), false);
+			return Response.json({text: 'שלום', language: 'Hebrew'});
+		});
+		assert.equal((await transcribe(Buffer.alloc(4), 'ru')).language, 'he');
 		t.mock.restoreAll();
 	}
 });
@@ -101,13 +121,14 @@ test('a failed translation reports the error without falling back to untranslate
 	assert.equal(request.mock.callCount(), 1);
 });
 
-test('translation sends language hints without a speaker ID and reads both texts', async t => {
+test('translation sends the source allowlist and only permitted speaker hints, then reads both texts', async t => {
 	configure(t, {sttTask: 'translate', sttLanguages: ['en', 'he'], sttVad: true});
-	for (const hint of ['he', 'ru', undefined]) {
+	for (const hint of ['en', 'he', 'ru', 'unknown', undefined]) {
 		t.mock.method(globalThis, 'fetch', async (_input: URL, init: RequestInit) => {
 			const form = init.body as FormData;
-			assert.equal(form.get('preferred_languages'), 'en,he');
-			assert.equal(form.get('recent_language'), hint === 'he' ? 'he' : null);
+			assert.equal(form.get('allowed_languages'), 'en,he');
+			assert.equal(form.has('preferred_languages'), false);
+			assert.equal(form.get('recent_language'), hint === 'he' || hint === 'en' ? hint : null);
 			assert.equal(form.has('language'), false);
 			return Response.json({text: ' Hello. ', original_text: ' שלום. ', language: 'he', language_probability: 0.71,
 				segments: [{avg_logprob: -0.3, no_speech_prob: 0.05}]});

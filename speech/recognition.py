@@ -1,7 +1,10 @@
-"""Prefer evidence from the source transcript over weak clip-level guesses."""
+"""Choose between Hebrew and English before decoding voice messages."""
 
 from dataclasses import dataclass
 import re
+
+
+LANGUAGES = frozenset({"he", "en"})
 
 
 @dataclass(frozen=True)
@@ -16,55 +19,37 @@ class Transcript:
         return bool(self.text) and not (self.no_speech > 0.6 and self.logprob < -0.7)
 
 
-def recognize(probabilities, seconds, preferred, recent, decode):
-    """Decode in the original language. A clear language switch always wins."""
-    detected = max(probabilities, key=probabilities.get)
-    confidence = probabilities[detected]
-    if detected == "he":
-        source = decode("he")
-        if source.usable and not re.search("[א-ת]", source.text) and re.search("[a-zA-Z]", source.text):
-            return decode("en")
-        return source
-    if "he" not in preferred:
-        return decode(detected)
+def recognize(probabilities, seconds, allowed, recent, decode):
+    """Only decode allowed languages, even when Whisper favors another one."""
+    if not allowed or not allowed <= LANGUAGES:
+        raise ValueError("Expected a nonempty subset of en,he")
+    if len(allowed) == 1:
+        return decode(next(iter(allowed)))
 
-    # A short single word can sound like several languages. Only widen the
-    # search for these clips or when the model has little evidence either way.
-    short = seconds < 1.6
-    unexpected_reply = short and detected not in preferred
-    if confidence >= 0.95 or (confidence >= 0.8 and not unexpected_reply):
-        return decode(detected)
-
-    hebrew = probabilities.get("he", 0)
-    english = probabilities.get("en", 0)
-    try_hebrew = hebrew >= 0.05 or recent == "he" or unexpected_reply
-    if try_hebrew:
-        candidate = decode("he")
-        # Whisper can translate English into Hebrew when forced. Check both
-        # script and token scores, and compare with the competing transcript.
-        if candidate.usable and re.search("[א-ת]", candidate.text):
-            if hebrew >= confidence / 2 and hebrew > english and candidate.logprob >= -0.55:
-                return candidate
-            alternative = decode(detected)
-            # A close result on a short reply can follow this speaker's
-            # recent language, unless the competing language is also expected.
-            margin = 0.2 if detected in preferred else 0.1
-            if unexpected_reply:
-                if recent == "he":
-                    margin = -0.05
-                elif confidence < 0.35:
-                    # No clear language leader. Prefer the better transcript.
-                    margin = 0
-                elif confidence >= 0.8:
-                    # A confident guess needs a substantial decoding advantage
-                    # to overturn it without any recent Hebrew context.
-                    margin = 0.2
-            if candidate.logprob >= -0.55 and (
-                not alternative.usable or candidate.logprob > alternative.logprob + margin
-            ):
-                return candidate
-            return alternative
-
-    if detected not in preferred and "en" in preferred and english >= 0.1 and confidence < 0.5:
+    # Keep the raw scores. Normalizing two tiny values would make an uncertain
+    # clip look confident and could mislead this speaker's next language hint.
+    he = probabilities.get("he", 0)
+    en = probabilities.get("en", 0)
+    if en >= 0.8:
         return decode("en")
-    return decode(detected)
+
+    hebrew = decode("he")
+    if not hebrew.usable or not re.search("[א-ת]", hebrew.text):
+        return decode("en")
+    if he >= 0.8 or (he > en and he >= 0.05 and hebrew.logprob >= -0.55):
+        return hebrew
+
+    # Compare the original transcripts when the language evidence is weak.
+    # A recent speaker hint breaks close decisions only on brief replies.
+    english = decode("en")
+    if not english.usable:
+        return hebrew
+    margin = 0.15 if en >= 0.4 else 0
+    if seconds < 1.6:
+        if recent == "he":
+            margin -= 0.05
+        elif recent == "en":
+            margin += 0.05
+    if hebrew.logprob > english.logprob + margin:
+        return hebrew
+    return english
