@@ -6,14 +6,27 @@ import {
 	type VoiceConnection,
 } from '@discordjs/voice';
 import type {Client, VoiceBasedChannel, VoiceState} from 'discord.js';
-import type {Transform} from 'node:stream';
+import type {Transform, TransformCallback} from 'node:stream';
 import prism from 'prism-media';
 import {pcmDurationMs, pcmToWavMono} from './audio.js';
 import {config} from './config.js';
 import type {Assignment} from './state.js';
-import {transcribe} from './stt.js';
+import {transcribe, type Transcription} from './stt.js';
 
 const TYPING_REFRESH_MS = 8000;
+const LANGUAGE_HINT_MS = 45_000;
+const MESSAGE_LIMIT = 2000;
+
+class VoiceDecoder extends prism.opus.Decoder {
+	override _transform(packet: Buffer, encoding: BufferEncoding, done: TransformCallback): void {
+		super._transform(packet, encoding, error => {
+			// @discordjs/opus reports OPUS_INVALID_PACKET as this TypeError.
+			// Skip only that packet so the rest of the utterance survives.
+			if (error instanceof TypeError && error.message === 'The compressed data passed is corrupted') return done();
+			done(error);
+		});
+	}
+}
 
 const LANGUAGE_LABELS: Record<string, string> = {
 	he: 'HEB', ru: 'RUS', es: 'SPA', ar: 'ARA', uk: 'UKR',
@@ -25,6 +38,27 @@ function translationPrefix(language: string): string {
 	const label = LANGUAGE_LABELS[language]
 		?? (/^[a-z]{2,3}$/.test(language) ? language.toUpperCase() : 'AUTO');
 	return `\`${label} → ENG\` `;
+}
+
+type TranscriptMessage = {userId: string; language: string; text: string; original: string};
+
+function truncate(text: string, limit: number): string {
+	if (text.length <= limit) return text;
+	return text.slice(0, limit - 1).replace(/[\uD800-\uDBFF]$/, '') + '…';
+}
+
+function formatTranscript({userId, language, text, original}: TranscriptMessage, room: string): string {
+	const speaker = `${room}<@${userId}>`;
+	const header = translationPrefix(language) + speaker;
+	if (!original) return `${header} ${text}`;
+	if (!/[a-z]/i.test(text) || normalize(text) === normalize(original)) {
+		return `\`HEB\` ${speaker}\n${original}`;
+	}
+
+	// Reserve half for each language and give any unused space to the longer line.
+	const available = MESSAGE_LIMIT - header.length - 2;
+	const source = truncate(original, Math.max(Math.floor(available / 2), available - text.length));
+	return `${header}\n${source}\n${truncate(text, available - source.length)}`;
 }
 
 /** Selection changed during an asynchronous lookup or connection handshake. */
@@ -50,13 +84,26 @@ const HALLUCINATIONS = new Set([
 	'תודה שצפיתם',
 ]);
 
-function isLikelyHallucination(text: string, durationMs: number): boolean {
-	if (durationMs >= 3000) {
-		return false;
-	}
+function normalize(text: string): string {
+	return text.toLowerCase().replaceAll(/[^\p{L}\p{N} ]/gu, '').replaceAll(/\s+/g, ' ').trim();
+}
 
-	const normalized = text.toLowerCase().replaceAll(/[^\p{L}\p{N} ]/gu, '').replaceAll(/\s+/g, ' ').trim();
-	return HALLUCINATIONS.has(normalized);
+function isLikelyHallucination(result: Transcription, original: string, durationMs: number): boolean {
+	if (durationMs >= 3000) return false;
+	const source = normalize(original);
+	const output = normalize(result.text);
+	// A one-word reply can have a weak language guess but a clear source
+	// transcript. A zero mean log probability also represents missing metadata.
+	const {avgLogprob, noSpeechProb, languageProbability = 0} = result;
+	if (result.language === 'en' && output === 'thank you' && languageProbability >= 0.9
+		&& avgLogprob < 0 && avgLogprob >= -0.45 && noSpeechProb <= 0.1) return false;
+	const trustedThanks = /^תודה( רבה)?( לך| לכם| לכן)?$/.test(source) && avgLogprob < 0
+		&& ((languageProbability >= 0.9 && noSpeechProb <= 0.2 && avgLogprob >= -0.7)
+			|| (noSpeechProb <= 0.1 && avgLogprob >= -0.45));
+	if (output === 'you' && /^(את|אתה|אתם|אתן)$/.test(source)
+		&& avgLogprob < 0 && avgLogprob >= -0.45 && noSpeechProb <= 0.1) return false;
+	if (trustedThanks && (output === 'thank you' || output === 'תודה' || output === 'תודה רבה')) return false;
+	return HALLUCINATIONS.has(output) || (!trustedThanks && HALLUCINATIONS.has(source));
 }
 
 type SessionDependencies = {
@@ -72,6 +119,7 @@ type SessionDependencies = {
 
 export class TranscriberSession {
 	private connection: VoiceConnection | undefined;
+	private readonly lastLanguage = new Map<string, {language: string; at: number}>();
 	private readonly capturing = new Map<string, number>();
 	private readonly activeCaptures = new Set<(publish: boolean) => void>();
 	private readonly dependencies: SessionDependencies;
@@ -105,7 +153,7 @@ export class TranscriberSession {
 			labelSource: () => false,
 			onConnectionLost: () => undefined,
 			isSelected: () => true,
-			createDecoder: () => new prism.opus.Decoder({rate: 48_000, channels: 2, frameSize: 960}),
+			createDecoder: () => new VoiceDecoder({rate: 48_000, channels: 2, frameSize: 960}),
 			flushTimeoutMs: 3000,
 			...dependencies,
 		};
@@ -376,6 +424,7 @@ export class TranscriberSession {
 
 	private invalidateAudio(): void {
 		this.epoch++;
+		this.lastLanguage.clear();
 		for (const finish of [...this.activeCaptures]) finish(false);
 		this.capturing.clear();
 		if (this.typingTimer) clearInterval(this.typingTimer);
@@ -393,11 +442,16 @@ export class TranscriberSession {
 		// Reserve before fetching the user: duplicate speaking events can overlap the fetch.
 		this.capturing.set(userId, epoch);
 		try {
-			const user = await this.client.users.fetch(userId).catch(() => null);
-			if (!user || user.bot || !this.audioIsCurrent(epoch, connection)) return;
-			while (!this.stopping && this.dependencies.isSelected() && this.audioIsCurrent(epoch, connection)) {
+			// The receiver delivers the first packet immediately after emitting
+			// "start". Even awaiting a resolved lookup would miss that packet.
+			const cached = this.client.users.cache.get(userId);
+			const user = cached && !cached.partial ? cached : await this.client.users.fetch(userId).catch(() => null);
+			if (!user || user.bot) return;
+			// A cache miss can outlast the entire utterance. A subscription that
+			// receives no packets never starts its silence timer.
+			while (!this.stopping && this.dependencies.isSelected() && this.audioIsCurrent(epoch, connection)
+				&& connection.receiver.speaking.users.has(userId)) {
 				await this.captureSegment(userId, epoch, connection);
-				if (!connection.receiver.speaking.users.has(userId)) break;
 			}
 		} catch (error) {
 			console.error(`[capture:${userId}]`, error);
@@ -504,13 +558,24 @@ export class TranscriberSession {
 			if (!this.audioIsCurrent(epoch)) return;
 			const durationMs = Math.round(pcmDurationMs(pcm));
 			if (durationMs < config.minSpeechMs) return;
-			const {text, language, noSpeechProb, avgLogprob} = await this.dependencies.transcribe(pcmToWavMono(pcm));
+			const at = Date.now();
+			const previous = this.lastLanguage.get(userId);
+			const hint = previous && at - previous.at < LANGUAGE_HINT_MS ? previous.language : undefined;
+			const result = await this.dependencies.transcribe(pcmToWavMono(pcm), hint);
 			if (!this.audioIsCurrent(epoch)) return;
-			if (!text || /^[\s.,!?\-–—'"«»()[\]]*$/.test(text)) return;
+			const {text, language, noSpeechProb, avgLogprob, originalText} = result;
+			const original = config.sttTask === 'translate' && language === 'he' && originalText && /[א-ת]/.test(originalText)
+				? originalText.trim() : '';
+			if (!original && (!text || /^[\s.,!?\-–—'"«»()[\]]*$/.test(text))) return;
 			if (config.sttTask === 'transcribe' && config.sttLanguages.length > 0 && !config.sttLanguages.includes(language)) return;
 			if (noSpeechProb > 0.6 && avgLogprob < -0.7) return;
-			if (isLikelyHallucination(text, durationMs)) return;
-			this.log(`<@${userId}> ${text}`, epoch, false, translationPrefix(language));
+			if (isLikelyHallucination(result, original, durationMs)) return;
+			// Only a confident detection can seed a hint. A corrected guess must
+			// never reinforce itself, or an older request overwrite a newer one.
+			if ((result.languageProbability ?? 0) >= 0.8 && at >= (this.lastLanguage.get(userId)?.at ?? 0)) {
+				this.lastLanguage.set(userId, {language, at});
+			}
+			this.log({userId, language, text, original}, epoch);
 		} catch (error) {
 			console.error(`[stt:${this.assignment.guildId}:${this.assignment.voiceChannelId}]`, error);
 		} finally {
@@ -518,10 +583,10 @@ export class TranscriberSession {
 		}
 	}
 
-	private log(content: string, audioEpoch?: number, allowStopped = false, prefix = ''): void {
+	private log(message: string | TranscriptMessage, audioEpoch?: number, allowStopped = false): void {
 		const destination = this.assignment.logChannelId;
-		if (this.dependencies.labelSource(destination)) content = `<#${this.assignment.voiceChannelId}> ${content}`;
-		content = `${prefix}${content}`.slice(0, 2000);
+		const room = this.dependencies.labelSource(destination) ? `<#${this.assignment.voiceChannelId}> ` : '';
+		const content = truncate(typeof message === 'string' ? room + message : formatTranscript(message, room), MESSAGE_LIMIT);
 		const canSend = () => (allowStopped || !this.destroyed)
 			&& (audioEpoch === undefined || this.audioIsCurrent(audioEpoch));
 		this.sendQueue = this.sendQueue.then(async () => {

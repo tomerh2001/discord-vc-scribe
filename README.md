@@ -12,6 +12,8 @@ Speech is translated into English by default, with automatic source-language det
 
 Translated messages start with a compact code-style language label, such as `HEB → ENG`, before the voice-channel and speaker labels. English speech has no translation label. If the speech server omits the source language, `AUTO → ENG` identifies automatic translation without guessing the language.
 
+The optional [Hebrew and English worker](#hebrew-and-english) posts the Hebrew transcript and its English translation together. English speech still appears once.
+
 Transcript messages render mentions without pinging anyone. With a local speech-to-text server, received audio stays on your hardware after Discord delivers it to the bot.
 
 ## How it works
@@ -21,7 +23,7 @@ flowchart LR
     MAP[Saved voice-to-chat mappings] --> PICK[Choose one occupied room]
     FOLLOW[Optional followed person] --> PICK
     PICK --> BOT[VC Scribe]
-    BOT -->|16kHz WAV per speaker| STT[Speech-to-text server]
+    BOT -->|48kHz mono WAV per speaker| STT[Speech-to-text server]
     STT -->|transcript| BOT
     BOT --> LOG[Selected room's chat destination]
 ```
@@ -101,6 +103,18 @@ The caller must be able to view both selected channels. The bot needs **View Cha
 
 Dragging the bot to another room does not create or change a mapping. Use the commands to change the rooms it watches. Disconnecting it manually does not remove a mapping; it can reconnect to an occupied mapped room.
 
+## Hebrew and English
+
+The CUDA worker recognizes Hebrew with Whisper and translates the resulting text locally with [Helsinki-NLP OPUS-MT](https://huggingface.co/Helsinki-NLP/opus-mt-tc-big-he-en). A Hebrew message contains the speaker, original words and English translation. If translation fails, the bot keeps the Hebrew under a `HEB` label. Other languages still use Whisper translation.
+
+1. On Linux, run `uv run speech/prepare_model.py /path/to/cache/he-en` once. The script checks the downloaded weights and creates a CPU translation model. Give the worker read access to this directory.
+2. Run `ghcr.io/tomerh2001/discord-vc-scribe:stt-cuda` with NVIDIA GPU access and mount the cache at `/cache`. Set `HF_HOME=/cache`. Use a multilingual model such as `Systran/faster-whisper-large-v3`. Keep this worker on the bot's internal network.
+3. Point the bot's `STT_URL` at the worker on port 8000. Set `STT_TASK=translate`, `STT_LANGUAGES=en,he` and `STT_VAD=true`.
+
+The worker checks speech activity before language detection. On ambiguous clips it can compare Hebrew with the leading language. A confident language detection can guide that speaker's short replies for 45 seconds. Only the language code goes to the worker. The bot clears hints when audio is invalidated, including on deafening or a destination change.
+
+The stock Speaches translations endpoint accepts no source-language override and omits the language probability. The bundled worker handles `/v1/audio/translations` for the bot and returns `original_text` for Hebrew, `language_probability` for the selected language and confidence scores for the source. Other endpoints go to Speaches.
+
 ## Configuration
 
 Set configuration in `.env`; see [.env.example](.env.example).
@@ -112,17 +126,19 @@ Set configuration in `.env`; see [.env.example](.env.example).
 | `STT_MODEL` | `Systran/faster-whisper-small` | Transcription model |
 | `STT_TASK` | `translate` | `translate` produces English; `transcribe` retains the source language |
 | `STT_LANGUAGE` | auto-detect | Optional source-language hint for transcription only |
-| `STT_LANGUAGES` | all | Source-language filter for transcription only; translation accepts every detected language |
+| `STT_LANGUAGES` | all | Filter for transcription. The bilingual worker treats these as preferences during translation |
 | `STT_VAD` | off | Enable server voice-activity detection with `true`, `yes`, or `1` |
 | `ALLOWED_GUILD_IDS` | allow all | Comma-separated server IDs; the bot leaves other servers |
 | `SILENCE_MS` | `1200` | Pause length that ends a speech segment |
-| `MIN_SPEECH_MS` | `600` | Discard shorter audio segments |
+| `MIN_SPEECH_MS` | `600` | Discard shorter audio segments. Defaults to `350` for translation with Hebrew enabled and VAD on |
 | `MAX_SEGMENT_MS` | `45000` | Split continuous speech into bounded segments |
 | `DATA_DIR` | `./data` | Directory containing saved mappings and follow settings |
 
 ## Development
 
-Node.js 24 or newer is required. Run `npm ci`, `npm run build`, and `npm test`. Tests use fake Discord clients to cover persistence, room selection, following, command permissions, and session lifecycle. CI runs these checks before publishing `ghcr.io/tomerh2001/discord-vc-scribe:latest` from `main`.
+Node.js 24 or newer is required. Run `npm ci`, `npm run build`, and `npm test`. Tests use fake Discord clients to cover persistence, room selection, following, command permissions, and session lifecycle. Run `python3 -m unittest discover -s speech` to test language selection. CI runs both suites before publishing the bot (`latest`) and speech worker (`stt-cuda`) from `main`.
+
+For an audio check, use short 48 kHz mono clips round-tripped through Opus. Include Hebrew replies under 600 ms, an English switch by the same speaker and silence. Compare both the Hebrew transcript and the English meaning, especially numbers and weekdays. A raw language guess on a clip where VAD removed all speech is not a spoken-language sample.
 
 Mappings are saved in `assignments.json` and follow settings in `settings.json`, both under `DATA_DIR`. Saved state is validated on load and written by atomic replacement. A corrupt file fails startup without erasing saved settings. Do not run multiple service processes with the same token or data directory. Failed mappings remain visible in status; repair permissions and reassign the room or restart to retry.
 

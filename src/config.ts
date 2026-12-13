@@ -18,29 +18,29 @@ function sttTask(): 'translate' | 'transcribe' {
 	return value;
 }
 
+const vad = ['1', 'true', 'yes'].includes((process.env.STT_VAD ?? '').toLowerCase());
+const languages = (process.env.STT_LANGUAGES ?? '').split(',').map(code => code.trim().toLowerCase()).filter(Boolean);
+const task = sttTask();
+
 export const config = {
 	token: required('DISCORD_TOKEN'),
 	/** Base URL of an OpenAI-compatible transcription server (speaches, faster-whisper-server, etc.). */
 	sttUrl: process.env.STT_URL ?? 'http://localhost:8000',
 	sttModel: process.env.STT_MODEL ?? 'Systran/faster-whisper-small',
 	/** Translate all detected speech to English, or transcribe in the source language. */
-	sttTask: sttTask(),
+	sttTask: task,
 	/** Transcription-only ISO 639-1 language hint (e.g. "en", "he"). Translation always auto-detects. */
 	sttLanguage: process.env.STT_LANGUAGE || undefined,
-	/** Transcription-only language allowlist. Translation accepts every detected language. Empty = keep all. */
-	sttLanguages: (process.env.STT_LANGUAGES ?? '')
-		.split(',')
-		.map(code => code.trim().toLowerCase())
-		.filter(Boolean),
-	/** Ask the STT server to run voice-activity detection before transcribing. */
-	sttVad: ['1', 'true', 'yes'].includes((process.env.STT_VAD ?? '').toLowerCase()),
+	/** Filter transcriptions, or guide ambiguous language detection during translation. */
+	sttLanguages: languages,
+	sttVad: vad,
 	/** Comma-separated guild IDs allowed to use the bot; it leaves any other guild. Empty = allow all. */
 	allowedGuildIds: (process.env.ALLOWED_GUILD_IDS ?? '')
 		.split(',')
 		.map(id => id.trim())
 		.filter(Boolean),
 	/** Segments shorter than this are discarded as noise. */
-	minSpeechMs: Number(process.env.MIN_SPEECH_MS ?? 600),
+	minSpeechMs: Number(process.env.MIN_SPEECH_MS ?? (vad && task === 'translate' && languages.includes('he') ? 350 : 600)),
 	/** How long a pause ends a speech segment. */
 	silenceMs: Number(process.env.SILENCE_MS ?? 1200),
 	/** Continuous speech is flushed to the transcriber in chunks of at most this length. */
