@@ -31,12 +31,13 @@ def recognize(probabilities, seconds, preferred, recent, decode):
     # A short single word can sound like several languages. Only widen the
     # search for these clips or when the model has little evidence either way.
     short = seconds < 1.6
-    if confidence >= 0.95 or (confidence >= 0.8 and (not short or detected in preferred or recent != "he")):
+    unexpected_reply = short and detected not in preferred
+    if confidence >= 0.95 or (confidence >= 0.8 and not unexpected_reply):
         return decode(detected)
 
     hebrew = probabilities.get("he", 0)
     english = probabilities.get("en", 0)
-    try_hebrew = hebrew >= 0.05 or recent == "he" or (short and detected not in preferred)
+    try_hebrew = hebrew >= 0.05 or recent == "he" or unexpected_reply
     if try_hebrew:
         candidate = decode("he")
         # Whisper can translate English into Hebrew when forced. Check both
@@ -48,8 +49,16 @@ def recognize(probabilities, seconds, preferred, recent, decode):
             # A close result on a short reply can follow this speaker's
             # recent language, unless the competing language is also expected.
             margin = 0.2 if detected in preferred else 0.1
-            if short and recent == "he" and detected not in preferred:
-                margin = -0.05
+            if unexpected_reply:
+                if recent == "he":
+                    margin = -0.05
+                elif confidence < 0.35:
+                    # No clear language leader. Prefer the better transcript.
+                    margin = 0
+                elif confidence >= 0.8:
+                    # A confident guess needs a substantial decoding advantage
+                    # to overturn it without any recent Hebrew context.
+                    margin = 0.2
             if candidate.logprob >= -0.55 and (
                 not alternative.usable or candidate.logprob > alternative.logprob + margin
             ):

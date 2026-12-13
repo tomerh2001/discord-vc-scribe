@@ -39,6 +39,15 @@ class LanguageTests(unittest.TestCase):
         self.assertEqual(self.choose(scores, recent="en"), "ar")
         self.assertEqual(self.choose(scores, recent="he", seconds=4), "ar")
 
+    def test_short_reply_with_no_history_compares_both_transcripts(self):
+        scores = {"pt": 0.89, "he": 0.004, "en": 0.03}
+        self.assertEqual(self.choose(scores, he_score=-0.24, other_score=-0.64), "he")
+        self.assertEqual(self.choose(scores, he_score=-0.3, other_score=-0.34), "pt")
+        self.assertEqual(self.choose(scores, seconds=2, he_score=-0.24, other_score=-0.64), "pt")
+        scores = {"pt": 0.2, "he": 0.01, "en": 0.12}
+        self.assertEqual(self.choose(scores, he_score=-0.53, other_score=-0.57), "he")
+        self.assertEqual(self.choose(scores, he_score=-0.53, other_score=-0.44), "pt")
+
     def test_dont_force_hebrew_without_source_evidence(self):
         scores = {"ru": 0.53, "he": 0.06}
         self.assertEqual(self.choose(scores, he_score=-0.8), "ru")
